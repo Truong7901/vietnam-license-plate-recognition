@@ -218,56 +218,47 @@ async function showModel() {
     }
   } catch(error) { notice(error.message,true); }
 }
-let liveTimer = null;
+let liveTimer = null, liveTotal = -1;
 async function pollLive() {
   try {
-    const data = await (await api('/api/recent')).json();
-    const body = $('live-body'); body.replaceChildren();
-    const visible = [];
-    for (const item of data.items) {
-      for (const plate of item.plates) {
-        const text = plate.display_plate || plate.plate;
-        const last = visible[visible.length - 1];
-        if (last && last.text === text) {
-          last.count += 1;
-          if (plate.saved) last.saved = true;
-          if (!plate.needs_review) last.needsReview = false;
-          continue;
-        }
-        visible.push({time: item.created_at, text, cropId: plate.crop_id || '', needsReview: plate.needs_review, saved: plate.saved, count: 1, latency: item.latency_ms});
-      }
+    const first = await (await api('/api/history?limit=100&offset=0')).json();
+    if (first.total === liveTotal) return; // no new saved plates; keep the rendered table as-is
+    const items = [...first.items];
+    while (items.length < first.total) {
+      const page = await (await api(`/api/history?limit=100&offset=${items.length}`)).json();
+      if (!page.items.length) break;
+      items.push(...page.items);
     }
-    $('live-empty').hidden = visible.length > 0;
-    for (const entry of visible) {
+    liveTotal = first.total;
+    const body = $('live-body'); body.replaceChildren();
+    $('live-empty').hidden = items.length > 0;
+    for (const item of items) {
       const row = element('tr');
-      row.append(element('td','',new Date(entry.time).toLocaleTimeString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh',hour12:false})));
+      row.append(element('td','',new Date(item.created_at).toLocaleString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh',hour12:false})));
       const plateCell = element('td');
-      if (entry.cropId) {
+      if (item.crop_url) {
         const thumb = element('img');
-        thumb.alt = `Ảnh biển số ${entry.text}`;
+        thumb.alt = `Ảnh biển số ${item.display_plate}`;
         thumb.style.cssText = 'height:38px;border-radius:6px;vertical-align:middle;margin-right:10px';
         thumb.onerror = () => thumb.remove();
-        thumb.src = '/api/recent-crops/' + entry.cropId;
+        thumb.src = item.crop_url;
         plateCell.append(thumb);
       }
-      plateCell.append(document.createTextNode(entry.text + (entry.count > 1 ? ` ×${entry.count}` : '')));
+      plateCell.append(document.createTextNode(item.display_plate || item.plate));
       row.append(plateCell);
-      const state = entry.saved ? 'Đã lưu' : entry.needsReview ? 'Cần kiểm tra' : 'Đọc được';
+      row.append(element('td','',`${Math.round(item.ocr_confidence * 100)}%`));
+      const state = item.needs_review ? 'Cần kiểm tra' : 'Đã lưu';
       const stateCell = element('td'); stateCell.append(element('span',`badge${state==='Cần kiểm tra' ? ' review' : ''}`,state)); row.append(stateCell);
-      row.append(element('td','',`${entry.latency} ms`));
       body.append(row);
     }
   } catch {}
 }
 function startLive() {
-  const img = $('live-stream');
-  if (!img.getAttribute('src')) img.src = '/api/live.mjpg';
   pollLive();
-  if (!liveTimer) liveTimer = setInterval(pollLive, 3000);
+  if (!liveTimer) liveTimer = setInterval(pollLive, 10000);
 }
 function stopLive() {
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
-  const img = $('live-stream'); if (img) img.removeAttribute('src');
 }
 document.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=> {
   if(button.dataset.tab!=='recognize') {stopCamera();stopVideo();}
