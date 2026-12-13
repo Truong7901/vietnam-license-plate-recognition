@@ -251,7 +251,13 @@ async function pollLive() {
       const stateCell = element('td'); stateCell.append(element('span',`badge${state==='Cần kiểm tra' ? ' review' : ''}`,state)); row.append(stateCell);
       body.append(row);
     }
-  } catch {}
+  } catch (error) {
+    if (!$('live-body').children.length) {
+      const empty = $('live-empty');
+      empty.textContent = `Không tải được lịch sử biển đã lưu (${error.message}).`;
+      empty.hidden = false;
+    }
+  }
 }
 function startLive() {
   pollLive();
