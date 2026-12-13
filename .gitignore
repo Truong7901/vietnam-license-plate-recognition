@@ -19,3 +19,6 @@ models/*config.yaml
 !models/README.md
 !models/plate_ocr_vn.onnx
 !models/plate_ocr_vn_config.yaml
+models/*.engine
+go2rtc.yaml
+go2rtc.exe

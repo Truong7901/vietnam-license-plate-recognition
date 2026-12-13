@@ -1,0 +1,35 @@
+{
+  "source": "rtsp://127.0.0.1:8554/camera",
+  "backend": "FFMPEG",
+  "frame": "2880x1620 (predict on <=1280px, as camera.py sends)",
+  "device": "0",
+  "ocr_providers": [
+    "CUDAExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "gpu": "NVIDIA GeForce RTX 3070",
+  "frames_measured": 45,
+  "detections_total": 0,
+  "frames_with_plate": 0,
+  "plates_seen_unique": [],
+  "decode_ms": {
+    "mean_ms": 17.44,
+    "p50_ms": 14.6,
+    "p95_ms": 28.13,
+    "min_ms": 12.94,
+    "max_ms": 36.22,
+    "implied_fps": 57.3
+  },
+  "pipeline_ms": {
+    "mean_ms": 9.31,
+    "p50_ms": 8.62,
+    "p95_ms": 13.68,
+    "min_ms": 7.47,
+    "max_ms": 16.7,
+    "implied_fps": 107.4
+  },
+  "process_rss_mb": 1012.1,
+  "torch_cuda_allocated_mb": 4.9,
+  "torch_cuda_peak_mb": 10.7,
+  "note": "predict includes detector + per-crop enhance_crop (Gamma+CLAHE) + OCR; excludes decode/HTTP/storage. WARNING: no plate in measured frames; OCR not exercised."
+}

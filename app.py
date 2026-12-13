@@ -9,13 +9,14 @@ import shutil
 import sqlite3
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,6 +26,9 @@ from temporal import StreamConsensus
 DATA = Path(os.getenv('PLATE_DATA_DIR', str(ROOT / 'runtime'))).resolve()
 API_KEY = os.getenv('PLATE_API_KEY', '')
 log = logging.getLogger(__name__)
+RECENT = deque(maxlen=60)
+RECENT_CROPS = deque(maxlen=40)
+LIVE_RTSP_URL = os.getenv('PLATE_RTSP_URL', 'rtsp://127.0.0.1:8554/camera')
 
 
 @contextmanager
@@ -100,6 +104,8 @@ def health():
     return {'status': 'ready' if getattr(app.state, 'engine', None) else 'model_unavailable',
             'detector': 'YOLO11n · fine-tuned Vietnamese plates', 'ocr': 'CCT S v2 · fine-tuned Vietnamese plates · single crop',
             'device': getattr(getattr(app.state, 'engine', None), 'device', None), 'auth_required': bool(API_KEY),
+            'ocr_providers': getattr(getattr(app.state, 'engine', None), 'ocr_providers', None),
+            'rtsp_url': LIVE_RTSP_URL,
             'version': app.version, 'storage_free_mb': round(shutil.disk_usage(DATA).free / 1024**2),
             'detector_weights_sha256': getattr(getattr(app.state, 'engine', None), 'detector_weights_sha256', None),
             'ocr_weights_sha256': getattr(getattr(app.state, 'engine', None), 'ocr_weights_sha256', None),
@@ -175,7 +181,7 @@ def recognize_image(image, source, confidence, save, session=None, sample_time=N
             selected_plates.add(item['plate'])
     request_id = uuid.uuid4().hex
     now = datetime.now(timezone.utc).isoformat()
-    files_written, records = [], []
+    files_written, records, recent_tokens = [], [], []
     try:
         if selected:
             path = DATA / 'images' / (request_id + '.jpg')
@@ -185,6 +191,9 @@ def recognize_image(image, source, confidence, save, session=None, sample_time=N
             for detection in detections:
                 should_save = any(item is detection for item in selected)
                 crop = detection.pop('crop')
+                crop_token = uuid.uuid4().hex
+                RECENT_CROPS.append((crop_token, jpeg_bytes(crop)))
+                recent_tokens.append(crop_token)
                 record_id = uuid.uuid4().hex
                 detection.update({'id': record_id, 'created_at': now, 'source': source,
                                   'image_url': f'/api/images/{request_id}' if should_save else None,
@@ -206,9 +215,54 @@ def recognize_image(image, source, confidence, save, session=None, sample_time=N
     if session is not None:
         for item in selected:
             app.state.streams.mark_saved(session, item, sample_time)
-    return {'request_id': request_id, 'created_at': now, 'width': image.shape[1], 'height': image.shape[0],
-            'latency_ms': round((time.perf_counter()-start)*1000, 1), 'detections': records,
-            'message': 'Không phát hiện biển số ở ngưỡng hiện tại.' if not records else None}
+    payload = {'request_id': request_id, 'created_at': now, 'width': image.shape[1], 'height': image.shape[0],
+               'latency_ms': round((time.perf_counter()-start)*1000, 1), 'detections': records,
+               'message': 'Không phát hiện biển số ở ngưỡng hiện tại.' if not records else None}
+    RECENT.append({'created_at': now, 'source': source, 'latency_ms': payload['latency_ms'],
+                   'plates': [{'display_plate': item.get('display_plate', ''), 'plate': item.get('plate', ''),
+                                'needs_review': bool(item.get('needs_review')), 'saved': bool(item.get('saved')),
+                                'crop_id': recent_tokens[index] if index < len(recent_tokens) else '',
+                                'status': (item.get('temporal') or {}).get('status', '')} for index, item in enumerate(records)]})
+    return payload
+
+
+@app.get('/api/recent', dependencies=[Depends(authorized)])
+def recent():
+    return {'items': list(reversed(RECENT))}
+
+
+@app.get('/api/recent-crops/{crop_id}')
+def recent_crop(crop_id: str):
+    for token, data in RECENT_CROPS:
+        if token == crop_id:
+            return Response(data, media_type='image/jpeg')
+    raise HTTPException(404, 'Ảnh crop không còn trong bộ đệm.')
+
+
+@app.get('/api/live.mjpg')
+def live_mjpg():
+    def frames():
+        import cv2
+        while True:
+            capture = cv2.VideoCapture(LIVE_RTSP_URL, cv2.CAP_FFMPEG)
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if not capture.isOpened():
+                capture.release()
+                time.sleep(2)
+                continue
+            try:
+                while True:
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    encoded_ok, buffer = cv2.imencode('.jpg', cv2.resize(frame, (960, 540)),
+                                                       [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    if encoded_ok:
+                        yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n'
+                    time.sleep(0.04)
+            finally:
+                capture.release()
+    return StreamingResponse(frames(), media_type='multipart/x-mixed-replace; boundary=frame')
 
 
 def history_query(plate, since, until):

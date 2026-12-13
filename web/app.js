@@ -218,11 +218,63 @@ async function showModel() {
     }
   } catch(error) { notice(error.message,true); }
 }
+let liveTimer = null;
+async function pollLive() {
+  try {
+    const data = await (await api('/api/recent')).json();
+    const body = $('live-body'); body.replaceChildren();
+    const visible = [];
+    for (const item of data.items) {
+      for (const plate of item.plates) {
+        const text = plate.display_plate || plate.plate;
+        const last = visible[visible.length - 1];
+        if (last && last.text === text) {
+          last.count += 1;
+          if (plate.saved) last.saved = true;
+          if (!plate.needs_review) last.needsReview = false;
+          continue;
+        }
+        visible.push({time: item.created_at, text, cropId: plate.crop_id || '', needsReview: plate.needs_review, saved: plate.saved, count: 1, latency: item.latency_ms});
+      }
+    }
+    $('live-empty').hidden = visible.length > 0;
+    for (const entry of visible) {
+      const row = element('tr');
+      row.append(element('td','',new Date(entry.time).toLocaleTimeString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh',hour12:false})));
+      const plateCell = element('td');
+      if (entry.cropId) {
+        const thumb = element('img');
+        thumb.alt = `Ảnh biển số ${entry.text}`;
+        thumb.style.cssText = 'height:38px;border-radius:6px;vertical-align:middle;margin-right:10px';
+        thumb.onerror = () => thumb.remove();
+        thumb.src = '/api/recent-crops/' + entry.cropId;
+        plateCell.append(thumb);
+      }
+      plateCell.append(document.createTextNode(entry.text + (entry.count > 1 ? ` ×${entry.count}` : '')));
+      row.append(plateCell);
+      const state = entry.saved ? 'Đã lưu' : entry.needsReview ? 'Cần kiểm tra' : 'Đọc được';
+      const stateCell = element('td'); stateCell.append(element('span',`badge${state==='Cần kiểm tra' ? ' review' : ''}`,state)); row.append(stateCell);
+      row.append(element('td','',`${entry.latency} ms`));
+      body.append(row);
+    }
+  } catch {}
+}
+function startLive() {
+  const img = $('live-stream');
+  if (!img.getAttribute('src')) img.src = '/api/live.mjpg';
+  pollLive();
+  if (!liveTimer) liveTimer = setInterval(pollLive, 3000);
+}
+function stopLive() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  const img = $('live-stream'); if (img) img.removeAttribute('src');
+}
 document.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=> {
   if(button.dataset.tab!=='recognize') {stopCamera();stopVideo();}
   document.querySelectorAll('[data-tab]').forEach(tab=> {const active=tab===button;tab.classList.toggle('active',active);tab.setAttribute('aria-selected',active);});
   document.querySelectorAll('.panel').forEach(panel=>panel.hidden=panel.id!==button.dataset.tab);
   if(button.dataset.tab==='history') showHistory(); if(button.dataset.tab==='model') showModel();
+  if(button.dataset.tab==='live') startLive(); else stopLive();
 }));
 $('key-save').addEventListener('click',()=> { sessionStorage.setItem('plate-api-key',$('api-key').value); notice('Đã áp dụng API key cho phiên trình duyệt này.'); });
 async function checkHealth() { try { const data=await (await api('/api/health')).json(); $('status').textContent=data.status==='ready' ? 'Mô hình sẵn sàng' : 'Chưa tải được mô hình'; $('status').classList.toggle('ready',data.status==='ready'); } catch { $('status').textContent='Mất kết nối API'; $('status').classList.remove('ready'); } }

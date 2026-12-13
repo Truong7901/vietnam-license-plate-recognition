@@ -9,6 +9,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+cv2.setNumThreads(2)  # 4-core box shared with the decode thread and camera worker; avoid pool thrash
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 ROOT = Path(__file__).resolve().parent
@@ -126,6 +128,24 @@ def rectify_plate(crop):
     return cv2.warpPerspective(crop, cv2.getPerspectiveTransform(points, target), (width, height))
 
 
+def enhance_crop(crop):
+    """Gamma theo độ sáng trung bình + CLAHE trên kênh L (LAB) để giảm lóa/thiếu sáng trước OCR."""
+    if crop.dtype != np.uint8 or crop.ndim != 3:
+        return crop
+    mean = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).mean())
+    if 5 < mean < 250:
+        gamma = float(np.clip(np.log(115 / 255) / np.log(mean / 255), 0.45, 2.2))
+        if abs(gamma - 1) > 0.05:
+            table = (np.clip((np.arange(256) / 255) ** gamma, 0, 1) * 255).astype(np.uint8)
+            crop = cv2.LUT(crop, table)
+    if min(crop.shape[:2]) < 24:
+        return crop
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+    lum, channel_a, channel_b = cv2.split(lab)
+    lum = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(lum)
+    return cv2.cvtColor(cv2.merge((lum, channel_a, channel_b)), cv2.COLOR_LAB2BGR)
+
+
 class PlateEngine:
     def __init__(self, detector=None, ocr=None, device='cpu'):
         from ultralytics import YOLO
@@ -134,16 +154,46 @@ class PlateEngine:
         import torch
 
         torch.set_num_threads(2)
-        self.detector_weights_sha256 = hashlib.sha256((ROOT/'models/plate_detector.pt').read_bytes()).hexdigest() if detector is None else None
+        # PLATE_DETECTOR_MODEL overrides the bundled YOLO11n (e.g. an exported .engine/.onnx).
+        detector_path = Path(os.getenv('PLATE_DETECTOR_MODEL', str(ROOT / 'models/plate_detector.pt'))).resolve()
+        self.detector_weights_sha256 = hashlib.sha256(detector_path.read_bytes()).hexdigest() if detector is None else None
         self.ocr_weights_sha256 = hashlib.sha256((ROOT/'models/plate_ocr_vn.onnx').read_bytes()).hexdigest() if ocr is None else None
-        self.detector = detector if detector is not None else YOLO(str(ROOT / 'models/plate_detector.pt'))
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
-        self.ocr = ocr if ocr is not None else LicensePlateRecognizer(
-            onnx_model_path=ROOT / 'models/plate_ocr_vn.onnx',
-            plate_config_path=ROOT / 'models/plate_ocr_vn_config.yaml',
-            providers=['CPUExecutionProvider'], sess_options=options)
+        self.detector = detector if detector is not None else YOLO(str(detector_path))
         self.device = ('0' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2 if self.device == 'cpu' else 1
+        # OCR follows the detector device: CUDAExecutionProvider when a GPU is requested and
+        # available, CPU otherwise (PLATE_OCR_PROVIDER=cpu forces CPU for troubleshooting).
+        available = ort.get_available_providers()
+        want_cuda = (os.getenv('PLATE_OCR_PROVIDER', '').lower() != 'cpu' and self.device != 'cpu'
+                     and torch.cuda.is_available() and 'CUDAExecutionProvider' in available)
+        self.ocr_providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if want_cuda else ['CPUExecutionProvider']
+        if want_cuda and os.name == 'nt':
+            # onnxruntime-gpu finds cuBLAS/cuDNN through these bundled torch DLLs (CUDA 12.x).
+            torch_lib = Path(torch.__file__).resolve().parent / 'lib'
+            if torch_lib.is_dir():
+                os.add_dll_directory(str(torch_lib))
+        if ocr is not None:
+            self.ocr = ocr
+        else:
+            try:
+                self.ocr = LicensePlateRecognizer(
+                    onnx_model_path=ROOT / 'models/plate_ocr_vn.onnx',
+                    plate_config_path=ROOT / 'models/plate_ocr_vn_config.yaml',
+                    providers=self.ocr_providers, sess_options=options)
+            except Exception:
+                if not want_cuda:
+                    raise
+                self.ocr_providers = ['CPUExecutionProvider']
+                self.ocr = LicensePlateRecognizer(
+                    onnx_model_path=ROOT / 'models/plate_ocr_vn.onnx',
+                    plate_config_path=ROOT / 'models/plate_ocr_vn_config.yaml',
+                    providers=self.ocr_providers, sess_options=options)
+        # ORT silently falls back when a provider DLL fails to load; report what the session really uses.
+        session = getattr(self.ocr, 'model', None)
+        if session is not None and hasattr(session, 'get_providers'):
+            self.ocr_providers = list(session.get_providers())
+        self.half = os.getenv('PLATE_DETECTOR_HALF', '0').lower() in ('1', 'true', 'yes')
         self.min_detail = float(os.getenv('PLATE_MIN_DETAIL', '25'))
         self.min_brightness = float(os.getenv('PLATE_MIN_BRIGHTNESS', '40'))
         if not math.isfinite(self.min_detail) or self.min_detail < 0 or not 0 <= self.min_brightness <= 255:
@@ -155,14 +205,14 @@ class PlateEngine:
         if min(crop.shape[:2]) < 8:
             return {'plate': '', 'raw_text': '', 'ocr_confidence': 0., 'valid_format': False}
         # FastPlateOCR's RGB model assumes in-memory arrays already use RGB.
-        predictions = self.ocr.run([cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)], return_confidence=True)
+        predictions = self.ocr.run([cv2.cvtColor(enhance_crop(crop), cv2.COLOR_BGR2RGB)], return_confidence=True)
         return decode_predictions(predictions)
 
     def predict(self, image, confidence=.35):
         height, width = image.shape[:2]
         with self.lock:
             result = self.detector.predict(image, imgsz=640, conf=confidence, device=self.device,
-                                           max_det=20, verbose=False)[0]
+                                           half=self.half, max_det=20, verbose=False)[0]
             detections = []
             for box in result.boxes:
                 x0, y0, x1, y1 = box.xyxy[0].cpu().numpy().tolist()
