@@ -275,12 +275,57 @@ async function pollLive() {
     }
   }
 }
+let livePc = null, livePlaying = false;
+function startMjpegFallback() {
+  const video = $('live-video'), img = $('live-mjpeg');
+  if (livePc) { livePc.close(); livePc = null; }
+  video.hidden = true; video.srcObject = null;
+  img.src = '/api/live.mjpg'; img.hidden = false;
+  $('live-player-status').textContent = 'Đang phát trực tiếp (MJPEG dự phòng).';
+  $('live-toggle').textContent = '■ Dừng xem';
+  livePlaying = true;
+}
+async function startLiveVideo() {
+  const video = $('live-video'), status = $('live-player-status');
+  livePlaying = true;
+  $('live-toggle').textContent = '■ Dừng xem';
+  status.textContent = 'Đang kết nối tới go2rtc…';
+  if (!window.RTCPeerConnection) return startMjpegFallback();
+  try {
+    livePc = new RTCPeerConnection({iceServers: []});
+    livePc.addTransceiver('video', {direction: 'recvonly'});
+    livePc.ontrack = event => {
+      video.srcObject = event.streams[0]; video.hidden = false; $('live-mjpeg').hidden = true;
+      status.textContent = 'Đang phát trực tiếp (WebRTC) — bấm “Dừng xem” để tắt.';
+    };
+    await livePc.setLocalDescription(await livePc.createOffer());
+    await new Promise(resolve => {
+      if (livePc.iceGatheringState === 'complete') return resolve();
+      const check = () => { if (livePc.iceGatheringState === 'complete') { livePc.removeEventListener('icegatheringstatechange', check); resolve(); } };
+      livePc.addEventListener('icegatheringstatechange', check); setTimeout(resolve, 3000);
+    });
+    const answer = await (await api('/api/live/webrtc', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sdp: livePc.localDescription.sdp})})).text();
+    await livePc.setRemoteDescription({type: 'answer', sdp: answer});
+    setTimeout(() => { if (livePlaying && video.hidden) startMjpegFallback(); }, 8000);
+  } catch { startMjpegFallback(); }
+}
+function stopLiveVideo() {
+  if (livePc) { livePc.close(); livePc = null; }
+  const video = $('live-video'), img = $('live-mjpeg');
+  video.srcObject = null; video.hidden = true;
+  img.removeAttribute('src'); img.hidden = true;
+  $('live-toggle').textContent = '▶ Xem trực tiếp';
+  $('live-player-status').textContent = 'Chưa phát — bấm “Xem trực tiếp” để xem video từ go2rtc.';
+  livePlaying = false;
+}
+$('live-toggle').addEventListener('click', () => { livePlaying ? stopLiveVideo() : startLiveVideo(); });
 function startLive() {
   pollLive();
   if (!liveTimer) liveTimer = setInterval(pollLive, 10000);
 }
 function stopLive() {
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  stopLiveVideo();
 }
 document.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=> {
   if(button.dataset.tab!=='recognize') {stopCamera();stopVideo();}

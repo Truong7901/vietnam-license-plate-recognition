@@ -210,9 +210,14 @@ def run_live(args, source, roi, stream_id, stream_started):
                     submit_jpeg(client, args, jpeg, score, len(candidates), started,
                                 selected_at - stream_started, stream_id, 'camera-cli')
                 except httpx.HTTPStatusError as error:
-                    if error.response is None or error.response.status_code not in (409, 429):
+                    status = error.response.status_code if error.response is not None else 0
+                    if status not in (409, 429) and status < 500:
                         raise
-                    print(f'skipped frame ({error.response.status_code}): sample_time={selected_at - stream_started:.3f}',
+                    print(f'skipped frame (http {status}): sample_time={selected_at - stream_started:.3f}',
+                          file=sys.stderr, flush=True)
+                except httpx.HTTPError as error:
+                    # Transient API slowness/outage (e.g. API restart): drop the frame, keep sampling.
+                    print(f'skipped frame ({type(error).__name__}): sample_time={selected_at - stream_started:.3f}',
                           file=sys.stderr, flush=True)
                 last_submitted, last_sample_at = seq, selected_at
                 next_at += args.interval

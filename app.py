@@ -239,6 +239,23 @@ def recent_crop(crop_id: str):
     raise HTTPException(404, 'Ảnh crop không còn trong bộ đệm.')
 
 
+@app.post('/api/live/webrtc', dependencies=[Depends(authorized)])
+async def live_webrtc(request: Request):
+    """Proxy a WHEP SDP offer to go2rtc so the Web UI only talks to this origin (:8000)."""
+    import httpx
+    try:
+        sdp = (await request.json()).get('sdp', '')
+    except Exception:
+        return Response('invalid json', status_code=400)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            reply = await client.post('http://127.0.0.1:1984/api/webrtc?src=camera',
+                                      content=sdp, headers={'Content-Type': 'application/sdp'})
+    except httpx.HTTPError:
+        return Response('go2rtc unavailable', status_code=502)
+    return Response(reply.content, media_type='application/sdp', status_code=reply.status_code)
+
+
 @app.get('/api/live.mjpg')
 def live_mjpg():
     def frames():
