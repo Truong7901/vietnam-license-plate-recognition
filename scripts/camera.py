@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import threading
 import time
 import uuid
@@ -93,11 +94,13 @@ class LatestFrameGrabber:
 
     def _open(self):
         # CAP_FFMPEG explicitly: the default Windows backend (MSMF) cannot open RTSP streams.
+        # NOTE: do not add OPEN_TIMEOUT params / N_THREADS here — with this OpenCV+FFmpeg
+        # build they make the RTSP client fall into a listen trap on the target address
+        # instead of connecting (observed repeatedly; plain capture connects reliably).
         capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG) if isinstance(self.source, str) else cv2.VideoCapture(self.source)
         if capture.isOpened():
             capture.set(cv2.CAP_PROP_FPS, 30)
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            capture.set(cv2.CAP_PROP_N_THREADS, 1)
         return capture
 
     def _run(self):
@@ -114,7 +117,7 @@ class LatestFrameGrabber:
                 # Crop+downscale+encode here, in the decode thread: a 2880p resize on the
                 # sampling thread holds the GIL and delays frame completion/notify.
                 frame = cap_frame(frame, self.roi)
-                ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
                 if not ok:
                     continue
                 with self.cond:
@@ -154,96 +157,21 @@ def submit_jpeg(client, args, jpeg, score, sampled, started, sample_time, stream
                       'processing_ms': round((time.monotonic() - started) * 1000, 1),
                       'video_time': None}, ensure_ascii=False), flush=True)
 
-
-def _decode_producer(source, roi, queue, want_score):
-    """Decode in a separate process: the sampling thread's cv2/NumPy work holds
-    the GIL in bursts and clumps frame completion; a process cannot be starved that way.
-    Sends ROI-cropped, <=1280px JPEG frames (seq, jpeg_bytes, monotonic_at, sharpness)
-    so the sampling loop only has to POST."""
-    import queue as queue_module
-    cv2.setNumThreads(1)
-    seq = -1
-    while True:
-        capture = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if isinstance(source, str) else cv2.VideoCapture(source)
-        if not capture.isOpened():
-            time.sleep(2)
-            continue
-        capture.set(cv2.CAP_PROP_FPS, 30)
-        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        capture.set(cv2.CAP_PROP_N_THREADS, 1)
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            seq += 1
-            frame = cap_frame(frame, roi)
-            ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-            if not ok:
-                continue
-            item = (seq, buf.tobytes(), time.monotonic(), sharpness(frame) if want_score else 0.)
-            try:
-                queue.put_nowait(item)
-            except queue_module.Full:
-                try:
-                    queue.get_nowait()
-                except Exception:
-                    pass
-                try:
-                    queue.put_nowait(item)
-                except Exception:
-                    pass
-        capture.release()
-        time.sleep(1)  # brief pause before reopening a dropped stream
-
-
-class ProcessGrabber:
-    """Same wait_next/stop interface as LatestFrameGrabber, backed by _decode_producer."""
-    def __init__(self, source, roi=None, want_score=True):
-        import multiprocessing as mp
-        self.ctx = mp.get_context('spawn')
-        self.queue = self.ctx.Queue(maxsize=2)
-        self.proc = self.ctx.Process(target=_decode_producer, args=(source, roi, self.queue, want_score), daemon=True)
-        self.stop_event = threading.Event()
-        self.latest_seq = -1
-
-    @property
-    def failed(self):
-        return not self.proc.is_alive()
-
-    def start(self):
-        self.proc.start()
-
-    def stop(self):
-        if self.proc.is_alive():
-            self.proc.terminate()
-            self.proc.join(timeout=3)
-
-    def wait_next(self, after_seq, timeout):
-        import queue as queue_module
-        deadline = time.monotonic() + max(0., timeout)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            try:
-                seq, jpeg, at, score = self.queue.get(timeout=remaining)
-            except queue_module.Empty:
-                return None
-            self.latest_seq = max(self.latest_seq, seq)
-            if seq > after_seq:
-                return seq, jpeg, at, score
-
-
 def run_live(args, source, roi, stream_id, stream_started):
     """Threaded-decode sampling loop for RTSP/webcam at the --fps pace."""
     import httpx
     want_score = args.burst > 1  # burst=1: sharpness is only log telemetry; skip its cost in the producer
-    try:
-        grabber = ProcessGrabber(source, roi, want_score)
-    except Exception:
-        grabber = LatestFrameGrabber(source, roi, want_score)  # fallback if spawning a process fails
+    # In-process thread grabber: subprocess decode children (spawn or Popen) were observed
+    # falling into an RTSP listen trap instead of connecting; in-process capture connects reliably.
+    grabber = LatestFrameGrabber(source, roi, want_score)
     grabber.start()
-    first = grabber.wait_next(-1, timeout=20)
+    # The producer retries the source forever; wait for its first frame instead of
+    # giving up after a fixed timeout (go2rtc/camera reconnects can take minutes).
+    first = None
+    while first is None and not grabber.failed:
+        first = grabber.wait_next(-1, timeout=30)
+        if first is None and not grabber.failed:
+            print('waiting for first frame from source...', file=sys.stderr, flush=True)
     if first is None:
         grabber.stop()
         raise SystemExit('Cannot open the camera/video source.')
