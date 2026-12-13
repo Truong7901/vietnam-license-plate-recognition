@@ -216,6 +216,11 @@ class PlateEngine:
             detections = []
             for box in result.boxes:
                 x0, y0, x1, y1 = box.xyxy[0].cpu().numpy().tolist()
+                # Reject strip-shaped false positives (signs/banners spanning the frame):
+                # real plates are never wider than ~5:1, and OCR-ing a 1200px-wide crop
+                # costs hundreds of ms, starving real plates of sampling budget.
+                if (x1 - x0) > 7 * max(1., y1 - y0):
+                    continue
                 pad_x, pad_y = (x1-x0) * .035, (y1-y0) * .035
                 x0, y0 = max(0, int(x0-pad_x)), max(0, int(y0-pad_y))
                 x1, y1 = min(width, int(x1+pad_x)), min(height, int(y1+pad_y))
