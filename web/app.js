@@ -10,7 +10,7 @@ function notice(message, error = false) {
   $('notice').hidden = false; noticeTimer = setTimeout(() => $('notice').hidden = true, 7000);
 }
 async function api(url, options = {}) {
-  const response = await fetch(url, {...options, headers: {...options.headers, 'X-API-Key': key()}});
+  const response = await fetch(url, {cache: 'no-store', ...options, headers: {...options.headers, 'X-API-Key': key()}});
   if (!response.ok) {
     let message = `Yêu cầu thất bại (${response.status})`;
     try { const body = await response.json(); message = typeof body.detail === 'string' ? body.detail : message; } catch {}
@@ -257,8 +257,9 @@ $('live-prev').addEventListener('click', () => { if (livePage > 1) { livePage--;
 $('live-next').addEventListener('click', () => { livePage++; renderLivePage(); });
 async function pollLive() {
   try {
+    const probe = await (await api('/api/history?limit=1&offset=0')).json();
+    if (probe.total === liveTotal) return; // no new saved plates; keep the rendered cards as-is
     const first = await (await api('/api/history?limit=100&offset=0')).json();
-    if (first.total === liveTotal) return; // no new saved plates; keep the rendered cards as-is
     const items = [...first.items];
     while (items.length < first.total) {
       const page = await (await api(`/api/history?limit=100&offset=${items.length}`)).json();
@@ -321,7 +322,7 @@ function stopLiveVideo() {
 $('live-toggle').addEventListener('click', () => { livePlaying ? stopLiveVideo() : startLiveVideo(); });
 function startLive() {
   pollLive();
-  if (!liveTimer) liveTimer = setInterval(pollLive, 10000);
+  if (!liveTimer) liveTimer = setInterval(pollLive, 5000);
 }
 function stopLive() {
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
