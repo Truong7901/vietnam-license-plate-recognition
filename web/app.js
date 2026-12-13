@@ -218,41 +218,57 @@ async function showModel() {
     }
   } catch(error) { notice(error.message,true); }
 }
-let liveTimer = null, liveTotal = -1;
+let liveTimer = null, liveTotal = -1, liveItems = [], livePage = 1;
+const LIVE_PAGE_SIZE = 12;
+function renderLivePage() {
+  const pages = Math.max(1, Math.ceil(liveItems.length / LIVE_PAGE_SIZE));
+  livePage = Math.min(livePage, pages);
+  const body = $('live-body'); body.replaceChildren();
+  $('live-empty').hidden = liveItems.length > 0;
+  $('live-prev').disabled = livePage <= 1;
+  $('live-next').disabled = livePage >= pages;
+  $('live-page').textContent = liveItems.length ? `${livePage}/${pages} · ${liveItems.length} lượt đã lưu` : '';
+  for (const item of liveItems.slice((livePage - 1) * LIVE_PAGE_SIZE, livePage * LIVE_PAGE_SIZE)) {
+    const card = element('article', 'plate-card');
+    const photo = element('div', 'plate-card-photo');
+    if (item.image_url) {
+      const shot = element('img'); shot.alt = `Ảnh phương tiện ${item.display_plate}`; shot.onerror = () => shot.remove(); shot.src = item.image_url; photo.append(shot);
+    }
+    photo.append(element('span', 'conf-badge', `${Math.round(item.ocr_confidence * 100)}%`));
+    card.append(photo);
+    const main = element('div', 'plate-card-main');
+    main.append(element('div', 'plate-card-type', item.source === 'camera-cli' ? 'Camera 01 · go2rtc' : 'Nguồn khác'));
+    card.append(main);
+    const row = element('div', 'plate-card-row');
+    if (item.crop_url) {
+      const thumb = element('img', 'plate-thumb'); thumb.alt = `Ảnh biển số ${item.display_plate}`; thumb.onerror = () => thumb.remove(); thumb.src = item.crop_url; row.append(thumb);
+    }
+    const plateInfo = element('div');
+    plateInfo.append(element('div', 'plate-card-plate', item.display_plate || item.plate));
+    plateInfo.append(element('div', 'plate-card-sub', `${item.needs_review ? 'Cần kiểm tra' : 'Đã lưu'} · phát hiện ${Math.round(item.detector_confidence * 100)}%`));
+    row.append(plateInfo);
+    card.append(row);
+    const meta = element('div', 'plate-card-meta', `Thời điểm: ${new Date(item.created_at).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh', hour12: false})}`);
+    card.append(meta);
+    body.append(card);
+  }
+}
+$('live-prev').addEventListener('click', () => { if (livePage > 1) { livePage--; renderLivePage(); } });
+$('live-next').addEventListener('click', () => { livePage++; renderLivePage(); });
 async function pollLive() {
   try {
     const first = await (await api('/api/history?limit=100&offset=0')).json();
-    if (first.total === liveTotal) return; // no new saved plates; keep the rendered table as-is
+    if (first.total === liveTotal) return; // no new saved plates; keep the rendered cards as-is
     const items = [...first.items];
     while (items.length < first.total) {
       const page = await (await api(`/api/history?limit=100&offset=${items.length}`)).json();
       if (!page.items.length) break;
       items.push(...page.items);
     }
-    liveTotal = first.total;
-    const body = $('live-body'); body.replaceChildren();
-    $('live-empty').hidden = items.length > 0;
-    for (const item of items) {
-      const row = element('tr');
-      row.append(element('td','',new Date(item.created_at).toLocaleString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh',hour12:false})));
-      const plateCell = element('td');
-      if (item.crop_url) {
-        const thumb = element('img');
-        thumb.alt = `Ảnh biển số ${item.display_plate}`;
-        thumb.style.cssText = 'height:38px;border-radius:6px;vertical-align:middle;margin-right:10px';
-        thumb.onerror = () => thumb.remove();
-        thumb.src = item.crop_url;
-        plateCell.append(thumb);
-      }
-      plateCell.append(document.createTextNode(item.display_plate || item.plate));
-      row.append(plateCell);
-      row.append(element('td','',`${Math.round(item.ocr_confidence * 100)}%`));
-      const state = item.needs_review ? 'Cần kiểm tra' : 'Đã lưu';
-      const stateCell = element('td'); stateCell.append(element('span',`badge${state==='Cần kiểm tra' ? ' review' : ''}`,state)); row.append(stateCell);
-      body.append(row);
-    }
+    liveTotal = first.total; liveItems = items; livePage = 1;
+    renderLivePage();
   } catch (error) {
-    if (!$('live-body').children.length) {
+    if (!liveItems.length) {
       const empty = $('live-empty');
       empty.textContent = `Không tải được lịch sử biển đã lưu (${error.message}).`;
       empty.hidden = false;
